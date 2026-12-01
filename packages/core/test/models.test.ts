@@ -102,7 +102,7 @@ describe("models.ts", () => {
     });
 
     it("does not borrow a window from a different model variant", () => {
-      for (const model of ["gpt-5.4", "claude-opus-4.99", "gpt-4o-fake", "my-gpt-4o-model"]) {
+      for (const model of ["gpt-5.99", "claude-opus-4.99", "gpt-4o-fake", "my-gpt-4o-model"]) {
         assert.equal(getContextLimit(model), 256000, model);
       }
     });
@@ -195,7 +195,7 @@ describe("models.ts", () => {
     });
 
     it("does not assign base-model pricing to unknown variants", () => {
-      for (const model of ["gpt-5.4", "claude-opus-4.99", "gpt-4o-fake", "my-gpt-4o-model", "gpt-5-preview"]) {
+      for (const model of ["gpt-5.99", "claude-opus-4.99", "gpt-4o-fake", "my-gpt-4o-model", "gpt-5-preview", "gpt-5.6-astra", "gpt-6.2-sol-fake"]) {
         assert.equal(estimateCost(model, 1000, 500), null, model);
       }
     });
@@ -222,6 +222,155 @@ describe("models.ts", () => {
     it("recognizes model date snapshots", () => {
       const cost = estimateCost("claude-opus-4-20250514", 1000, 500);
       assert.ok(cost !== null);
+    });
+
+    it("prices the official GPT-5.6 alias as Sol without borrowing unknown variants", () => {
+      for (const model of ["gpt-5.6", "openai/gpt-5.6-sol-latest", "GPT-5-6-SOL"]) {
+        assert.equal(getContextLimit(model), 1050000);
+        assert.equal(estimateCost(model, 1000, 1000, 1000, 1000), 0.04175);
+      }
+      assert.equal(getContextLimit("gpt-5.6-astra"), 256000);
+      assert.equal(estimateCost("gpt-5.6-astra", 1000, 1000), null);
+    });
+
+    it("applies OpenAI long-prompt prices to the whole request strictly above 272k", () => {
+      const models: [string, number, number, number, number][] = [
+        ["gpt-6.2-astra", 8, 40, 0.4, 10],
+        ["openai/gpt-6.2-sol-latest", 2, 10, 0.1, 2.5],
+        ["gpt-6.1-sol", 2, 10, 0.1, 2.5],
+        ["gpt-6.1-terra", 1, 5, 0.05, 1.25],
+        ["gpt-6-astra", 10, 50, 1, 12.5],
+        ["gpt-6-sol", 2, 10, 0.2, 2.5],
+        ["gpt-6-luna", 0.1, 0.5, 0.01, 0.125],
+        ["gpt-5.6-sol", 5, 30, 0.5, 6.25],
+        ["gpt-5.6", 5, 30, 0.5, 6.25],
+        ["gpt-5.6-terra", 2, 12, 0.2, 2.5],
+        ["gpt-5.6-luna", 0.2, 1.2, 0.02, 0.25],
+      ];
+      for (const [model, input, output, read, write] of models) {
+        for (const prompt of [271999, 272000, 272001]) {
+          let inputMultiplier = 1;
+          let outputMultiplier = 1;
+          if (prompt > 272000) {
+            inputMultiplier = 2;
+            outputMultiplier = 1.5;
+          }
+          // Reads and writes both count toward the threshold, but not output.
+          const expected = Math.round(
+            ((prompt - 2000) * input + 1000 * read + 1000 * write) * inputMultiplier
+            + 1000 * output * outputMultiplier,
+          ) / 1000000;
+          assert.equal(estimateCost(model, prompt - 2000, 1000, 1000, 1000), expected, `${model}: ${prompt}`);
+        }
+        assert.equal(estimateCost(model, 0, 300000), 300000 * output / 1000000, model);
+        assert.equal(estimateCost(model, 0, 0, 0, 0), 0, model);
+      }
+    });
+
+    it("counts all-cached prompts toward OpenAI long-context pricing", () => {
+      assert.equal(estimateCost("gpt-6.2-sol", 0, 0, 272000), 0.0272);
+      assert.equal(estimateCost("gpt-6.2-sol", 0, 0, 272001), 0.0544);
+      assert.equal(estimateCost("gpt-6.2-sol", 0, 0, 0, 272000), 0.68);
+      assert.equal(estimateCost("gpt-6.2-sol", 0, 0, 0, 272001), 1.360005);
+    });
+
+    it("includes the documented older OpenAI cached-input rates", () => {
+      for (const [model, price] of [
+        ["gpt-5.2", 0.175], ["gpt-5.1-codex-mini", 0.025],
+        ["gpt-4.1", 0.5], ["gpt-4.1-nano", 0.025],
+        ["gpt-4o", 1.25], ["gpt-4o-mini", 0.075],
+        ["o3", 0.5], ["o4-mini", 0.275], ["o3-mini", 0.55], ["o1", 7.5],
+        ["o3-deep-research", 2.5], ["o4-mini-deep-research", 0.5],
+      ] as const) {
+        assert.equal(estimateCost(model, 0, 0, 1000), Math.round(price * 1000) / 1000000, model);
+      }
+    });
+
+    it("does not treat an unpriced cache operation as free", () => {
+      for (const model of ["gpt-5.4", "gpt-5.5", "gpt-4o", "gemini-4-argon", "MiniMax-M3", "MiniMax-M3.1-Flash"]) {
+        assert.notEqual(estimateCost(model, 1000, 1000, 0, 0), null, model);
+        assert.equal(estimateCost(model, 1000, 1000, 0, 1), null, model);
+      }
+      assert.equal(estimateCost("gpt-5.4-pro", 1000, 1000, 1), null);
+      assert.equal(estimateCost("gemini-3-pro-preview", 1000, 1000, 1), null);
+      assert.equal(estimateCost("gemini-1.5-pro", 1000, 1000, 1), null);
+    });
+
+    it("retains unknown estimates when Gemini request IDs can redirect", () => {
+      for (const model of ["gemini-2.5-pro", "google/gemini-2.5-flash", "gemini-2.5-pro-latest"]) {
+        assert.equal(getContextLimit(model), 1048576);
+        assert.equal(estimateCost(model, 1000, 1000), null, model);
+      }
+      assert.notEqual(estimateCost("gemini-2.5-pro-preview-06-05", 1000, 1000), null);
+    });
+
+    it("uses the pricing page's long-prompt tiers for GPT-5.4 and GPT-5.5", () => {
+      for (const [model, input, output] of [
+        ["gpt-5.4", 2.5, 15], ["gpt-5.4-pro", 30, 180],
+        ["gpt-5.5", 5, 30], ["gpt-5.5-pro", 30, 180],
+      ] as const) {
+        for (const prompt of [271999, 272000, 272001]) {
+          let inputPrice: number = input;
+          let outputPrice: number = output;
+          if (prompt > 272000) {
+            inputPrice *= 2;
+            outputPrice *= 1.5;
+          }
+          const expected = Math.round(prompt * inputPrice + 1000 * outputPrice) / 1000000;
+          assert.equal(estimateCost(model, prompt, 1000), expected, model);
+        }
+      }
+    });
+
+    it("charges Haiku 5.5 at the higher full-request price only above 100k", () => {
+      for (const prompt of [99999, 100000, 100001]) {
+        let multiplier = 1;
+        if (prompt > 100000) {
+          multiplier = 5;
+        }
+        const expected = Math.round(
+          ((prompt - 3000) * 0.1 + 1000 * 0.5 + 2000 * 0.01 + 1000 * 0.125) * multiplier,
+        ) / 1000000;
+        assert.equal(estimateCost("anthropic/claude-haiku-5-5", prompt - 3000, 1000, 2000, 1000), expected);
+      }
+      assert.equal(estimateCost("claude-fable-5.2", 100001, 0), 0.800008);
+    });
+
+    it("uses current Gemini 4 rates rather than expired introductory prices", () => {
+      for (const model of ["gemini-4-carbon", "google/gemini-4-argon"]) {
+        assert.equal(getContextLimit(model), 1048576);
+        assert.equal(estimateCost(model, 1000, 1000, 1000), 0.0242);
+      }
+      assert.equal(estimateCost("gemini-4-neon", 1000, 1000, 1000), 0.01815);
+      assert.equal(estimateCost("gemini-4-hydrogen", 1000, 1000, 1000), 0.009075);
+    });
+
+    it("uses Gemini Pro's full-request tier strictly above 200k", () => {
+      for (const prompt of [199999, 200000, 200001]) {
+        let input = 2;
+        let output = 12;
+        let read = 0.2;
+        if (prompt > 200000) {
+          input = 4;
+          output = 18;
+          read = 0.4;
+        }
+        const expected = Math.round((prompt - 1000) * input + 1000 * read + 1000 * output) / 1000000;
+        assert.equal(estimateCost("gemini-3.1-pro-preview", prompt - 1000, 1000, 1000), expected);
+      }
+    });
+
+    it("supports MiniMax M3 Standard tiers without inventing Priority model aliases", () => {
+      for (const prompt of [511999, 512000, 512001]) {
+        let multiplier = 1;
+        if (prompt > 512000) {
+          multiplier = 2;
+        }
+        const expected = Math.round(((prompt - 1000) * 0.3 + 1000 * 0.06 + 1000 * 1.2) * multiplier) / 1000000;
+        assert.equal(estimateCost("minimax/MiniMax-M3", prompt - 1000, 1000, 1000), expected);
+      }
+      assert.equal(estimateCost("MiniMax-M3-priority", 1000, 1000), null);
+      assert.equal(estimateCost("MiniMax-M3.1-Flash", 512001, 0), 0.0768);
     });
   });
 

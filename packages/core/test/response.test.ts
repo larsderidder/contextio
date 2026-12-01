@@ -94,10 +94,7 @@ describe("response.ts", () => {
     });
 
     it("extracts model from various fields", () => {
-      assert.equal(
-        parseResponseUsage({ model: "gpt-4o" }).model,
-        "gpt-4o",
-      );
+      assert.equal(parseResponseUsage({ model: "gpt-4o" }).model, "gpt-4o");
       assert.equal(
         parseResponseUsage({ modelVersion: "gemini-2.0" }).model,
         "gemini-2.0",
@@ -310,5 +307,151 @@ data: [DONE]`;
       assert.equal(result.inputTokens, 100);
       assert.equal(result.outputTokens, 12);
     });
+  });
+});
+
+// Official contracts:
+// https://developers.openai.com/api/docs/guides/prompt-caching
+// https://platform.claude.com/docs/en/build-with-claude/streaming
+// https://aistudio.google.com/api-reference/generate-content
+// https://aistudio.google.com/docs/long-decode?generate-content=true
+function sse(events: unknown[]): string {
+  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+}
+
+describe("current usage snapshots", () => {
+  it("retains the inclusive OpenAI contract and exposes disjoint write lifetimes", () => {
+    const body = sse([
+      { type: "response.created", response: { usage: { input_tokens: 10 } } },
+      {
+        type: "response.completed",
+        response: {
+          model: "gpt-6.1-sol",
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 40,
+            input_tokens_details: {
+              cached_tokens: 200,
+              cache_write_tokens: 300,
+              cache_write_tokens_details: {
+                ttl_30m_tokens: 200,
+                ttl_12h_tokens: 100,
+              },
+            },
+          },
+        },
+      },
+      {
+        type: "response.in_progress",
+        response: { usage: { input_tokens: 9999 } },
+      },
+    ]);
+    for (const result of [
+      parseResponseUsage(body),
+      parseStreamingTokens(body, "openai"),
+    ]) {
+      assert.ok(result);
+      assert.equal(result.hasInputTokens, true);
+      assert.equal(result.inputTokens, 1000);
+      assert.equal(result.cacheReadTokens, 200);
+      assert.equal(result.cacheWriteTokens, 300);
+      assert.equal(result.cacheWrite30mTokens, 200);
+      assert.equal(result.cacheWrite12hTokens, 100);
+      assert.equal(result.model, "gpt-6.1-sol");
+    }
+  });
+
+  it("updates cumulative Anthropic input and output and preserves explicit zero usage", () => {
+    const body = sse([
+      {
+        type: "message_start",
+        message: {
+          usage: {
+            input_tokens: 100,
+            cache_creation_input_tokens: 30,
+            cache_creation: {
+              ephemeral_5m_input_tokens: 20,
+              ephemeral_1h_input_tokens: 10,
+            },
+          },
+        },
+      },
+      {
+        type: "message_delta",
+        usage: { input_tokens: 200, output_tokens: 50 },
+      },
+      { type: "message_delta", usage: { input_tokens: 0, output_tokens: 0 } },
+    ]);
+    for (const result of [
+      parseResponseUsage(body),
+      parseStreamingTokens(body, "anthropic"),
+    ]) {
+      assert.ok(result);
+      assert.equal(result.inputTokens, 0);
+      assert.equal(result.outputTokens, 0);
+      assert.equal(result.hasInputTokens, true);
+      assert.equal(result.hasOutputTokens, true);
+      assert.equal(result.cacheWrite5mTokens, 20);
+      assert.equal(result.cacheWrite1hTokens, 10);
+    }
+    assert.equal(parseResponseUsage({ usage: {} }).hasInputTokens, false);
+    assert.equal(
+      parseResponseUsage({ usage: { input_tokens: 0 } }).hasInputTokens,
+      true,
+    );
+    assert.ok(
+      parseStreamingTokens(
+        sse([
+          { choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } },
+        ]),
+        "openai",
+      ),
+    );
+  });
+
+  it("keeps Gemini snapshots cumulative, separates tool prompts/thoughts and retains missing fields", () => {
+    const body = sse([
+      {
+        usageMetadata: {
+          promptTokenCount: 1000,
+          cachedContentTokenCount: 200,
+          toolUsePromptTokenCount: 50,
+          candidatesTokenCount: 20,
+          thoughtsTokenCount: 30,
+        },
+      },
+      {
+        usageMetadata: {
+          candidatesTokenCount: 40,
+          thoughtsTokenCount: 60,
+          totalTokenCount: 1150,
+        },
+      },
+      { usageMetadata: {} },
+    ]);
+    for (const result of [
+      parseResponseUsage(body),
+      parseStreamingTokens(body, "gemini"),
+    ]) {
+      assert.ok(result);
+      assert.equal(result.contextInputTokens, 1000);
+      assert.equal(result.inputTokens, 850);
+      assert.equal(result.outputTokens, 40);
+      assert.equal(result.billedOutputTokens, 100);
+    }
+    const usage = parseResponseUsage({
+      usageMetadata: {
+        promptTokenCount: 1000,
+        toolUsePromptTokenCount: 50,
+        thoughtsTokenCount: 60,
+        totalTokenCount: 1150,
+      },
+    });
+    assert.equal(usage.outputTokens, 40);
+    assert.equal(
+      parseResponseUsage({ usage: { input_tokens: -1, output_tokens: "5" } })
+        .hasInputTokens,
+      false,
+    );
   });
 });

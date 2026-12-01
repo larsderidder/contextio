@@ -10,9 +10,9 @@
 
 /** Parsed token usage from an API response. */
 export interface ParsedResponseUsage {
-  /** Input or prompt tokens, excluding cache reads where providers report them separately. */
+  /** Provider input count: inclusive for OpenAI, fresh for Anthropic and Gemini. */
   inputTokens: number;
-  /** Output or completion tokens, excluding thinking tokens where providers report them separately. */
+  /** Provider output count: includes reasoning for OpenAI/Anthropic, not Gemini. */
   outputTokens: number;
   /** Cache read tokens. */
   cacheReadTokens: number;
@@ -20,6 +20,16 @@ export interface ParsedResponseUsage {
   cacheWriteTokens: number;
   /** Reasoning or thinking tokens. */
   thinkingTokens: number;
+  toolUsePromptTokens?: number;
+  /** Distinguish omitted counters from authoritative zeroes. */
+  hasInputTokens: boolean;
+  hasOutputTokens: boolean;
+  contextInputTokens?: number;
+  billedOutputTokens?: number;
+  cacheWrite5mTokens?: number;
+  cacheWrite1hTokens?: number;
+  cacheWrite30mTokens?: number;
+  cacheWrite12hTokens?: number;
   /** Model identifier. */
   model: string | null;
   /** Finish reasons, such as stop, length, or end_turn. */
@@ -35,6 +45,8 @@ function emptyUsage(stream = false): ParsedResponseUsage {
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     thinkingTokens: 0,
+    hasInputTokens: false,
+    hasOutputTokens: false,
     model: null,
     finishReasons: [],
     stream,
@@ -52,10 +64,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function asRecordArray(value: unknown): Record<string, unknown>[] | null {
   if (!Array.isArray(value)) return null;
   return value.filter(isRecord);
-}
-
-function numberValue(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 function stringValue(value: unknown): string | null {
@@ -82,30 +90,54 @@ function hasSseData(body: string): boolean {
   return body.split("\n").some((line) => readSseData(line) !== null);
 }
 
+/** Ignore invalid external counters, while preserving explicit zero snapshots. */
+function tokenCount(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return undefined;
+}
+
 function setOpenAiUsage(
   result: ParsedResponseUsage,
   usage: Record<string, unknown>,
 ): void {
-  result.inputTokens =
-    numberValue(usage.input_tokens) ||
-    numberValue(usage.prompt_tokens) ||
-    result.inputTokens;
-  result.outputTokens =
-    numberValue(usage.output_tokens) ||
-    numberValue(usage.completion_tokens) ||
-    result.outputTokens;
+  const input =
+    tokenCount(usage.input_tokens) ?? tokenCount(usage.prompt_tokens);
+  const output =
+    tokenCount(usage.output_tokens) ?? tokenCount(usage.completion_tokens);
+  result.hasInputTokens ||= input !== undefined;
+  result.hasOutputTokens ||= output !== undefined;
+  result.inputTokens = input ?? result.inputTokens;
+  result.outputTokens = output ?? result.outputTokens;
+  const inputDetails =
+    asRecord(usage.input_tokens_details) ??
+    asRecord(usage.prompt_tokens_details);
+  const writes = asRecord(inputDetails?.cache_write_tokens_details);
+  const creation = asRecord(usage.cache_creation);
   result.cacheReadTokens =
-    numberValue(usage.cache_read_input_tokens) ||
-    numberValue(asRecord(usage.input_tokens_details)?.cached_tokens) ||
-    numberValue(asRecord(usage.prompt_tokens_details)?.cached_tokens) ||
+    tokenCount(usage.cache_read_input_tokens) ??
+    tokenCount(inputDetails?.cached_tokens) ??
     result.cacheReadTokens;
   result.cacheWriteTokens =
-    numberValue(usage.cache_creation_input_tokens) || result.cacheWriteTokens;
+    tokenCount(usage.cache_creation_input_tokens) ??
+    tokenCount(inputDetails?.cache_write_tokens) ??
+    result.cacheWriteTokens;
+  result.cacheWrite5mTokens =
+    tokenCount(creation?.ephemeral_5m_input_tokens) ??
+    result.cacheWrite5mTokens;
+  result.cacheWrite1hTokens =
+    tokenCount(creation?.ephemeral_1h_input_tokens) ??
+    result.cacheWrite1hTokens;
+  result.cacheWrite30mTokens =
+    tokenCount(writes?.ttl_30m_tokens) ?? result.cacheWrite30mTokens;
+  result.cacheWrite12hTokens =
+    tokenCount(writes?.ttl_12h_tokens) ?? result.cacheWrite12hTokens;
   result.thinkingTokens =
-    numberValue(usage.thinking_tokens) ||
-    numberValue(usage.reasoning_tokens) ||
-    numberValue(asRecord(usage.output_tokens_details)?.reasoning_tokens) ||
-    numberValue(asRecord(usage.completion_tokens_details)?.reasoning_tokens) ||
+    tokenCount(usage.thinking_tokens) ??
+    tokenCount(usage.reasoning_tokens) ??
+    tokenCount(asRecord(usage.output_tokens_details)?.reasoning_tokens) ??
+    tokenCount(asRecord(usage.completion_tokens_details)?.reasoning_tokens) ??
     result.thinkingTokens;
 }
 
@@ -113,14 +145,40 @@ function setGeminiUsage(
   result: ParsedResponseUsage,
   usage: Record<string, unknown>,
 ): void {
-  const prompt = numberValue(usage.promptTokenCount);
-  const cached = numberValue(usage.cachedContentTokenCount);
+  const prompt =
+    tokenCount(usage.promptTokenCount) ??
+    result.inputTokens +
+      result.cacheReadTokens -
+      (result.toolUsePromptTokens ?? 0);
+  const cached =
+    tokenCount(usage.cachedContentTokenCount) ?? result.cacheReadTokens;
+  result.hasInputTokens ||= tokenCount(usage.promptTokenCount) !== undefined;
+  result.hasOutputTokens ||=
+    tokenCount(usage.candidatesTokenCount) !== undefined ||
+    tokenCount(usage.totalTokenCount) !== undefined;
+  result.contextInputTokens =
+    tokenCount(usage.initialPromptTokenCount) ?? prompt;
   result.inputTokens = Math.max(0, prompt - cached);
-  result.outputTokens =
-    numberValue(usage.candidatesTokenCount) ||
-    Math.max(0, numberValue(usage.totalTokenCount) - prompt);
   result.cacheReadTokens = cached;
-  result.thinkingTokens = numberValue(usage.thoughtsTokenCount);
+  result.thinkingTokens =
+    tokenCount(usage.thoughtsTokenCount) ?? result.thinkingTokens;
+  const toolPrompt =
+    tokenCount(usage.toolUsePromptTokenCount) ??
+    result.toolUsePromptTokens ??
+    0;
+  result.toolUsePromptTokens = toolPrompt;
+  result.inputTokens += toolPrompt;
+  const total = tokenCount(usage.totalTokenCount);
+  const candidates = tokenCount(usage.candidatesTokenCount);
+  if (candidates !== undefined) {
+    result.outputTokens = candidates;
+  } else if (total !== undefined) {
+    result.outputTokens = Math.max(
+      0,
+      total - prompt - toolPrompt - result.thinkingTokens,
+    );
+  }
+  result.billedOutputTokens = result.outputTokens + result.thinkingTokens;
 }
 
 function collectFinishReasons(candidates: unknown, field: string): string[] {
@@ -233,11 +291,20 @@ export function parseResponseUsage(responseData: unknown): ParsedResponseUsage {
   if (stopReason) {
     result.finishReasons = [stopReason];
   } else if (responseData.choices) {
-    result.finishReasons = collectFinishReasons(responseData.choices, "finish_reason");
+    result.finishReasons = collectFinishReasons(
+      responseData.choices,
+      "finish_reason",
+    );
   } else if (responseData.candidates) {
-    result.finishReasons = collectFinishReasons(responseData.candidates, "finishReason");
+    result.finishReasons = collectFinishReasons(
+      responseData.candidates,
+      "finishReason",
+    );
   } else if (geminiResp?.candidates) {
-    result.finishReasons = collectFinishReasons(geminiResp.candidates, "finishReason");
+    result.finishReasons = collectFinishReasons(
+      geminiResp.candidates,
+      "finishReason",
+    );
   }
 
   return result;
@@ -260,11 +327,7 @@ function parseStreamingUsage(
       result.model = stringValue(message?.model) || result.model;
       const usage = asRecord(message?.usage);
       if (usage) {
-        result.inputTokens = numberValue(usage.input_tokens);
-        result.cacheReadTokens = numberValue(usage.cache_read_input_tokens);
-        result.cacheWriteTokens = numberValue(usage.cache_creation_input_tokens);
-        result.thinkingTokens =
-          numberValue(usage.thinking_tokens) || numberValue(usage.reasoning_tokens);
+        setOpenAiUsage(result, usage);
       }
     }
 
@@ -274,11 +337,7 @@ function parseStreamingUsage(
       if (stopReason) result.finishReasons = [stopReason];
       const usage = asRecord(parsed.usage);
       if (usage) {
-        result.outputTokens = numberValue(usage.output_tokens) || result.outputTokens;
-        result.thinkingTokens =
-          numberValue(usage.thinking_tokens) ||
-          numberValue(usage.reasoning_tokens) ||
-          result.thinkingTokens;
+        setOpenAiUsage(result, usage);
       }
     }
 
@@ -287,7 +346,8 @@ function parseStreamingUsage(
     if (openAiUsage) {
       setOpenAiUsage(result, openAiUsage);
     }
-    const choices = asRecordArray(parsed.choices) ?? asRecordArray(response?.choices);
+    const choices =
+      asRecordArray(parsed.choices) ?? asRecordArray(response?.choices);
     const choiceFinish = choices?.[0]?.finish_reason;
     if (typeof choiceFinish === "string") {
       result.finishReasons = [choiceFinish];
@@ -311,6 +371,14 @@ function parseStreamingUsage(
       stringValue(response?.modelVersion) ||
       stringValue(response?.model) ||
       result.model;
+    if (
+      response?.usage &&
+      ["response.completed", "response.incomplete", "response.failed"].includes(
+        String(parsed.type),
+      )
+    ) {
+      break;
+    }
   }
 
   return result;
@@ -342,11 +410,7 @@ export function parseStreamingTokens(
         result.model = stringValue(message?.model) || result.model;
         const usage = asRecord(message?.usage);
         if (usage) {
-          result.inputTokens = numberValue(usage.input_tokens);
-          result.cacheReadTokens = numberValue(usage.cache_read_input_tokens);
-          result.cacheWriteTokens = numberValue(usage.cache_creation_input_tokens);
-          result.thinkingTokens =
-            numberValue(usage.thinking_tokens) || numberValue(usage.reasoning_tokens);
+          setOpenAiUsage(result, usage);
         }
       }
       if (parsed.type === "message_delta") {
@@ -355,17 +419,24 @@ export function parseStreamingTokens(
         if (stopReason) result.finishReasons = [stopReason];
         const usage = asRecord(parsed.usage);
         if (usage) {
-          result.outputTokens = numberValue(usage.output_tokens);
-          result.thinkingTokens =
-            numberValue(usage.thinking_tokens) ||
-            numberValue(usage.reasoning_tokens) ||
-            result.thinkingTokens;
+          setOpenAiUsage(result, usage);
         }
       }
     } else if (provider === "openai" || provider === "chatgpt") {
-      const usage = asRecord(parsed.usage);
-      if (usage && parsed.choices) {
+      const response = asRecord(parsed.response);
+      const usage = asRecord(parsed.usage) ?? asRecord(response?.usage);
+      if (usage && (parsed.choices || response)) {
         setOpenAiUsage(result, usage);
+        result.model = stringValue(response?.model) ?? result.model;
+        if (
+          [
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+          ].includes(String(parsed.type))
+        ) {
+          break;
+        }
       }
       const choices = asRecordArray(parsed.choices);
       const finishReason = choices?.[0]?.finish_reason;
@@ -385,8 +456,8 @@ export function parseStreamingTokens(
   }
 
   if (
-    result.inputTokens === 0 &&
-    result.outputTokens === 0 &&
+    !result.hasInputTokens &&
+    !result.hasOutputTokens &&
     result.cacheReadTokens === 0 &&
     result.cacheWriteTokens === 0 &&
     result.thinkingTokens === 0
