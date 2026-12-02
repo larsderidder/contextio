@@ -76,11 +76,19 @@ function loadCaptureDisplay(filepath: string): CaptureDisplay | null {
   const model = parseModelName(capture);
   const latencyMs = capture.timings?.total_ms ?? 0;
 
-  // Estimate cost - use cache tokens if available
+  // OpenAI input includes cache reads/writes; the estimator expects fresh input.
+  let inputTokens = usage.inputTokens;
+  if (
+    ["chat-completions", "responses", "chatgpt-backend"].includes(capture.apiFormat) ||
+    ((!capture.apiFormat || capture.apiFormat === "unknown") &&
+      (capture.provider === "openai" || capture.provider === "chatgpt"))
+  ) {
+    inputTokens = Math.max(0, inputTokens - usage.cacheReadTokens - usage.cacheWriteTokens);
+  }
   const cost = estimateCost(
     model,
-    usage.inputTokens,
-    usage.outputTokens,
+    inputTokens,
+    usage.billedOutputTokens ?? usage.outputTokens,
     usage.cacheReadTokens,
     usage.cacheWriteTokens,
   );

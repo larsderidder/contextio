@@ -409,6 +409,65 @@ describe("current usage snapshots", () => {
     );
   });
 
+  for (const testCase of [
+    {
+      name: "retains Gemini initial context across cumulative billed-prompt updates",
+      snapshots: [
+        { promptTokenCount: 1000, initialPromptTokenCount: 1000, cachedContentTokenCount: 200, toolUsePromptTokenCount: 50 },
+        { promptTokenCount: 7000 },
+        { candidatesTokenCount: 20 },
+      ],
+      context: 1000,
+      input: 6850,
+    },
+    {
+      name: "accepts a Gemini initial prompt supplied without other input counters",
+      snapshots: [{ promptTokenCount: 7000 }, { initialPromptTokenCount: 1000 }],
+      context: 1000,
+      input: 7000,
+    },
+    {
+      name: "retains an explicit zero Gemini initial prompt after a correction",
+      snapshots: [
+        { promptTokenCount: 7000, initialPromptTokenCount: 1000 },
+        { initialPromptTokenCount: 0 },
+        { promptTokenCount: 8000 },
+      ],
+      context: 0,
+      input: 8000,
+    },
+    {
+      name: "updates Gemini context from prompt snapshots when no initial count is supplied",
+      snapshots: [{ promptTokenCount: 1000 }, { promptTokenCount: 7000 }],
+      context: 7000,
+      input: 7000,
+    },
+    {
+      name: "ignores invalid Gemini initial counts without losing an earlier valid count",
+      snapshots: [
+        { promptTokenCount: 7000, initialPromptTokenCount: 1000 },
+        { promptTokenCount: 8000, initialPromptTokenCount: -1 },
+      ],
+      context: 1000,
+      input: 8000,
+    },
+  ]) {
+    it(testCase.name, () => {
+      const body = sse(testCase.snapshots.map((usageMetadata) => ({ usageMetadata })));
+      const wrapped = sse(testCase.snapshots.map((usageMetadata) => ({ response: { usageMetadata } })));
+      for (const result of [
+        parseResponseUsage(body),
+        parseResponseUsage({ streaming: true, chunks: body }),
+        parseResponseUsage({ streaming: true, chunks: wrapped }),
+        parseStreamingTokens(body, "gemini"),
+      ]) {
+        assert.ok(result);
+        assert.equal(result.contextInputTokens, testCase.context);
+        assert.equal(result.inputTokens, testCase.input);
+      }
+    });
+  }
+
   it("keeps Gemini snapshots cumulative, separates tool prompts/thoughts and retains missing fields", () => {
     const body = sse([
       {

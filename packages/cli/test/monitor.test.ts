@@ -12,7 +12,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { CaptureData } from "@contextio/core";
+import { estimateCost, type CaptureData } from "@contextio/core";
 
 // --- parseDuration ---
 
@@ -112,6 +112,85 @@ describe("runMonitor listing", () => {
     console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
     return fn().finally(() => { console.log = orig; }).then(() => lines.join("\n"));
   }
+
+  /** Check the request row rather than the rounded aggregate total. */
+  async function assertCost(capture: CaptureData, expected: number | null): Promise<void> {
+    assert.ok(expected !== null);
+    writeFixtures([capture]);
+    const { runMonitor } = await import("../dist/monitor.js");
+    const out = await captureConsole(() =>
+      runMonitor({ command: "monitor", session: capture.sessionId, last: null, source: null, once: true }),
+    );
+    const row = out.split("\n").find((line) => line.includes("211ms"));
+    assert.ok(row, `request row missing in: ${out}`);
+    assert.ok(row.endsWith(`$${expected.toFixed(2)}`), `incorrect cost in: ${row}`);
+  }
+
+  it("partitions inclusive OpenAI input before cache pricing and long-context tier selection", async () => {
+    for (const { apiFormat, provider } of [
+      { apiFormat: "chat-completions", provider: "custom" },
+      { apiFormat: "responses", provider: "openai" },
+      { apiFormat: "chatgpt-backend", provider: "chatgpt" },
+      { apiFormat: "unknown", provider: "openai" },
+    ]) {
+      let usage: Record<string, unknown> = {
+        input_tokens: 272000,
+        output_tokens: 1000,
+        input_tokens_details: { cached_tokens: 190000, cache_write_tokens: 10000 },
+      };
+      if (apiFormat === "chat-completions") {
+        usage = {
+          prompt_tokens: usage.input_tokens,
+          completion_tokens: usage.output_tokens,
+          prompt_tokens_details: usage.input_tokens_details,
+        };
+      }
+      await assertCost(makeCapture({
+        sessionId: "cached-openai",
+        provider,
+        apiFormat,
+        requestBody: { model: "gpt-6.1-sol" },
+        responseBody: JSON.stringify({ usage }),
+      }), estimateCost("gpt-6.1-sol", 72000, 1000, 190000, 10000));
+    }
+  });
+
+  it("keeps Anthropic cache tokens additive and does not bill thinking twice", async () => {
+    await assertCost(makeCapture({
+      sessionId: "cached-anthropic",
+      provider: "anthropic",
+      apiFormat: "anthropic-messages",
+      requestBody: { model: "claude-sonnet-4-6" },
+      responseBody: JSON.stringify({
+        usage: {
+          input_tokens: 72000,
+          output_tokens: 1000,
+          cache_read_input_tokens: 190000,
+          cache_creation_input_tokens: 10000,
+          thinking_tokens: 500,
+        },
+      }),
+    }), estimateCost("claude-sonnet-4-6", 72000, 1000, 190000, 10000));
+  });
+
+  it("bills Gemini thinking output once with candidates or a total-only fallback", async () => {
+    for (const extra of [{ candidatesTokenCount: 100 }, {}]) {
+      await assertCost(makeCapture({
+        sessionId: "gemini-thinking",
+        provider: "gemini",
+        apiFormat: "gemini",
+        requestBody: { model: "gemini-4-argon" },
+        responseBody: JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 1000,
+            thoughtsTokenCount: 50000,
+            totalTokenCount: 51100,
+            ...extra,
+          },
+        }),
+      }), estimateCost("gemini-4-argon", 1000, 50100));
+    }
+  });
 
   it("prints the table header", async () => {
     writeFixtures([]);

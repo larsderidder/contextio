@@ -141,9 +141,14 @@ function setOpenAiUsage(
     result.thinkingTokens;
 }
 
+interface GeminiUsageAccumulator {
+  initialPromptTokens?: number;
+}
+
 function setGeminiUsage(
   result: ParsedResponseUsage,
   usage: Record<string, unknown>,
+  accumulator: GeminiUsageAccumulator = {},
 ): void {
   const prompt =
     tokenCount(usage.promptTokenCount) ??
@@ -156,8 +161,9 @@ function setGeminiUsage(
   result.hasOutputTokens ||=
     tokenCount(usage.candidatesTokenCount) !== undefined ||
     tokenCount(usage.totalTokenCount) !== undefined;
-  result.contextInputTokens =
-    tokenCount(usage.initialPromptTokenCount) ?? prompt;
+  accumulator.initialPromptTokens =
+    tokenCount(usage.initialPromptTokenCount) ?? accumulator.initialPromptTokens;
+  result.contextInputTokens = accumulator.initialPromptTokens ?? prompt;
   result.inputTokens = Math.max(0, prompt - cached);
   result.cacheReadTokens = cached;
   result.thinkingTokens =
@@ -315,6 +321,7 @@ function parseStreamingUsage(
   result: ParsedResponseUsage,
 ): ParsedResponseUsage {
   const lines = chunks.split("\n");
+  const accumulator: GeminiUsageAccumulator = {};
   for (const line of lines) {
     const data = readSseData(line);
     if (data === null || data === "[DONE]") continue;
@@ -356,7 +363,7 @@ function parseStreamingUsage(
     const geminiCarrier = parsed.usageMetadata ? parsed : response;
     const geminiUsage = asRecord(geminiCarrier?.usageMetadata);
     if (geminiUsage) {
-      setGeminiUsage(result, geminiUsage);
+      setGeminiUsage(result, geminiUsage, accumulator);
     }
     const candidates =
       asRecordArray(parsed.candidates) ?? asRecordArray(response?.candidates);
@@ -395,6 +402,7 @@ export function parseStreamingTokens(
   provider: string,
 ): ParsedResponseUsage | null {
   const result = emptyUsage(true);
+  const accumulator: GeminiUsageAccumulator = {};
 
   const lines = body.split("\n");
   for (const line of lines) {
@@ -445,7 +453,9 @@ export function parseStreamingTokens(
       }
     } else if (provider === "gemini") {
       const usage = asRecord(parsed.usageMetadata);
-      if (usage) setGeminiUsage(result, usage);
+      if (usage) {
+        setGeminiUsage(result, usage, accumulator);
+      }
       const candidates = asRecordArray(parsed.candidates);
       const finishReason = candidates?.[0]?.finishReason;
       if (typeof finishReason === "string") {
