@@ -33,6 +33,9 @@ export interface ProviderRow {
 	custom_headers: string | null; // JSON object
 	allow_base_url_override: number;
 	base_url_override_header: string | null;
+	fallback_provider_id: string | null;
+	fallback_model: string | null;
+	fallback_enabled: number | null;
 	source: string;
 	dynamic: number;
 	created_at: number;
@@ -101,6 +104,9 @@ function rowToProviderConfig(row: ProviderRow): ProviderConfig & { source: strin
 		customHeaders: safeJsonParse(row.custom_headers, {}),
 		allowBaseUrlOverride: row.allow_base_url_override === 1,
 		baseUrlOverrideHeader: row.base_url_override_header ?? `x-${row.id}-baseurl`,
+		fallbackProviderId: row.fallback_provider_id ?? undefined,
+		fallbackModel: row.fallback_model ?? undefined,
+		fallbackEnabled: row.fallback_enabled !== null ? row.fallback_enabled === 1 : undefined,
 		source: row.source,
 		dynamic: row.dynamic === 1,
 	};
@@ -130,6 +136,9 @@ function providerConfigToRow(config: ProviderConfig): Omit<ProviderRow, "id" | "
 		custom_headers: JSON.stringify(config.customHeaders),
 		allow_base_url_override: config.allowBaseUrlOverride ? 1 : 0,
 		base_url_override_header: config.baseUrlOverrideHeader,
+		fallback_provider_id: config.fallbackProviderId ?? null,
+		fallback_model: config.fallbackModel ?? null,
+		fallback_enabled: config.fallbackEnabled == null ? null : (config.fallbackEnabled ? 1 : 0),
 		source: "file",
 		dynamic: 1,
 	};
@@ -149,8 +158,9 @@ export function createProvider(config: ProviderConfig): ProviderConfig {
 			rate_limit_max_requests, rate_limit_window_ms, rate_limit_buffer_capacity,
 			retry_max_retries, retry_base_delay_ms, retry_max_delay_ms,
 			retry_retryable_statuses, retry_jitter_factor, retry_max_stream_retries, retry_max_response_buffer_size, retry_enabled, custom_headers,
-			allow_base_url_override, base_url_override_header, source, dynamic
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			allow_base_url_override, base_url_override_header, source, dynamic,
+			fallback_provider_id, fallback_model, fallback_enabled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`);
 
 	try {
@@ -176,7 +186,10 @@ export function createProvider(config: ProviderConfig): ProviderConfig {
 			row.allow_base_url_override,
 			row.base_url_override_header,
 			row.source,
-			row.dynamic
+			row.dynamic,
+			row.fallback_provider_id,
+			row.fallback_model,
+			row.fallback_enabled
 		);
 	} catch (err) {
 		if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
@@ -263,6 +276,9 @@ export function updateProvider(id: string, config: ProviderConfig): ProviderConf
 			custom_headers = ?,
 			allow_base_url_override = ?,
 			base_url_override_header = ?,
+			fallback_provider_id = ?,
+			fallback_model = ?,
+			fallback_enabled = ?,
 			source = ?,
 			dynamic = ?
 		WHERE id = ?
@@ -288,6 +304,9 @@ export function updateProvider(id: string, config: ProviderConfig): ProviderConf
 		row.custom_headers,
 		row.allow_base_url_override,
 		row.base_url_override_header,
+		row.fallback_provider_id,
+		row.fallback_model,
+		row.fallback_enabled,
 		existingRow.source,  // Preserve original source
 		existingRow.dynamic, // Preserve original dynamic
 		id

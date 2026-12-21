@@ -91,7 +91,18 @@ maxResponseBufferSize: z.number().int().positive().max(100 * 1024 * 1024).option
 		enabled: z.boolean().optional(),
 	}).optional(),
 	customHeaders: z.record(z.string()).optional(),
-});
+	// Fallback provider configuration (for rate limiting fallback)
+	fallbackProviderId: z.string().optional(),
+	fallbackModel: z.string().optional(),
+	fallbackEnabled: z.boolean().optional(),
+})
+.refine(
+	(data) => !data.fallbackEnabled || data.fallbackProviderId,
+	{
+		message: "fallbackProviderId is required when fallbackEnabled is true",
+		path: ["fallbackProviderId"],
+	}
+);
 
 export type ProviderConfigInput = z.input<typeof ProviderConfigSchema>;
 export type ProviderConfigOutput = z.output<typeof ProviderConfigSchema>;
@@ -150,6 +161,9 @@ function toCoreProviderConfig(input: ProviderConfigOutput, existing?: CoreProvid
 		customHeaders: input.customHeaders ?? existing?.customHeaders ?? {},
 		allowBaseUrlOverride: input.allowBaseUrlOverride ?? existing?.allowBaseUrlOverride ?? true,
 		baseUrlOverrideHeader: input.baseUrlOverrideHeader ?? existing?.baseUrlOverrideHeader ?? `x-${input.id}-baseurl`,
+		fallbackProviderId: input.fallbackProviderId ?? existing?.fallbackProviderId,
+		fallbackModel: input.fallbackModel ?? existing?.fallbackModel,
+		fallbackEnabled: input.fallbackEnabled ?? existing?.fallbackEnabled,
 	};
 	if (input.models !== undefined) {
 		coreConfig.models = input.models;
@@ -173,6 +187,9 @@ function fromCoreProviderConfig(core: CoreProviderConfig & { models?: string[] }
 		rateLimit: core.rateLimit,
 		retry: core.retry,
 		customHeaders: core.customHeaders,
+		fallbackProviderId: core.fallbackProviderId,
+		fallbackModel: core.fallbackModel,
+		fallbackEnabled: core.fallbackEnabled,
 	};
 }
 

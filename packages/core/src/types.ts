@@ -414,6 +414,10 @@ export interface ProviderConfig {
 	allowBaseUrlOverride: boolean;
 	/** Header name to use for base URL override (e.g., "x-openai-baseurl"). */
 	baseUrlOverrideHeader: string;
+	// Fallback provider configuration (for rate limiting fallback)
+	fallbackProviderId?: string;
+	fallbackModel?: string;
+	fallbackEnabled?: boolean;
 }
 
 /**
@@ -478,6 +482,9 @@ export function validateProviderConfig(config: ProviderConfig): void {
 	const baseUrlOverrideHeader = config.baseUrlOverrideHeader ?? `x-${config.id}-baseurl`;
 	if (typeof baseUrlOverrideHeader !== "string" || baseUrlOverrideHeader.trim() === "") {
 		throw new Error("ProviderConfig.baseUrlOverrideHeader must be a non-empty string");
+	}
+	if (config.fallbackEnabled && !config.fallbackProviderId) {
+		throw new Error("ProviderConfig.fallbackProviderId is required when fallbackEnabled is true");
 	}
 }
 

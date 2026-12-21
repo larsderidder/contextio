@@ -13,7 +13,7 @@ import {
 	deleteProvider,
 	isDatabaseAvailable,
 	type ProviderConfigInput,
-} from "../dist/lib/providers.js";
+} from "./providers.js";
 
 import { closeDb, initDb } from "@contextio/core/db";
 
@@ -81,6 +81,15 @@ function createProviderInput(overrides: Partial<ProviderConfigInput> = {}): Prov
 		customHeaders: {},
 	};
 	return { ...base, ...overrides };
+}
+
+function createFallbackProviderInput(overrides: Partial<ProviderConfigInput> = {}): ProviderConfigInput {
+	return createProviderInput({
+		id: `fallback-provider-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+		name: "Fallback Provider",
+		baseUrl: "https://fallback.provider/api",
+		...overrides,
+	});
 }
 
 describe("Database-backed provider functions", () => {
@@ -199,6 +208,39 @@ describe("Database-backed provider functions", () => {
 			assert.equal(result.dynamic, true);
 		});
 
+		it("creates a provider with fallback fields and round-trips them", async () => {
+			const input = createFallbackProviderInput({
+				id: "fallback-create-test",
+				fallbackProviderId: "openai",
+				fallbackModel: "gpt-4o-mini",
+				fallbackEnabled: true,
+			});
+
+			const result = await createProvider(input);
+			assert.equal(result.id, "fallback-create-test");
+			assert.equal(result.fallbackProviderId, "openai");
+			assert.equal(result.fallbackModel, "gpt-4o-mini");
+			assert.equal(result.fallbackEnabled, true);
+
+			// Verify it round-trips through getProviderById
+			const fetched = await getProviderById("fallback-create-test");
+			assert.ok(fetched !== null);
+			assert.equal(fetched!.fallbackProviderId, "openai");
+			assert.equal(fetched!.fallbackModel, "gpt-4o-mini");
+			assert.equal(fetched!.fallbackEnabled, true);
+		});
+
+		it("creates a provider with fallback fields unset (undefined)", async () => {
+			const input = createFallbackProviderInput({
+				id: "fallback-unset-test",
+			});
+
+			const result = await createProvider(input);
+			assert.equal(result.fallbackProviderId, undefined);
+			assert.equal(result.fallbackModel, undefined);
+			assert.equal(result.fallbackEnabled, undefined);
+		});
+
 		it("throws error when provider with same ID already exists", async () => {
 			const input = createProviderInput({ id: "duplicate-create" });
 			await createProvider(input);
@@ -217,6 +259,16 @@ describe("Database-backed provider functions", () => {
 					baseUrl: "https://invalid.test/api",
 				} as any),
 				/Required/
+			);
+		});
+
+		it("rejects fallbackEnabled without fallbackProviderId", async () => {
+			await assert.rejects(
+				async () => await createProvider(createFallbackProviderInput({
+					id: "fallback-validation-test",
+					fallbackEnabled: true,
+				})),
+				/fallbackProviderId is required when fallbackEnabled is true/
 			);
 		});
 	});
@@ -242,6 +294,27 @@ describe("Database-backed provider functions", () => {
 			assert.deepEqual(result.models, ["updated-model"]);
 			assert.equal(result.source, "file");
 			assert.equal(result.dynamic, true);
+		});
+
+		it("preserves fallback fields on partial update", async () => {
+			await createProvider(createFallbackProviderInput({
+				id: "fallback-update-test",
+				fallbackProviderId: "openai",
+				fallbackModel: "gpt-4o-mini",
+				fallbackEnabled: true,
+			}));
+
+			// Partial update: only change the name, fallback fields should be preserved
+			const result = await updateProvider("fallback-update-test", createProviderInput({
+				id: "fallback-update-test",
+				name: "Updated Fallback Provider",
+				baseUrl: "https://updated-fallback.test/api",
+			}));
+
+			assert.equal(result.name, "Updated Fallback Provider");
+			assert.equal(result.fallbackProviderId, "openai");
+			assert.equal(result.fallbackModel, "gpt-4o-mini");
+			assert.equal(result.fallbackEnabled, true);
 		});
 
 		it("throws error when provider ID in body doesn't match URL parameter", async () => {
